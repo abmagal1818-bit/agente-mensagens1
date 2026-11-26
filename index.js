@@ -2031,13 +2031,13 @@ function formatarEstoque(modeloFiltro = null) {
     });
     const lista = relevantes.length > 0 ? relevantes : estoqueAtual;
     return lista.map(v => {
-      const cabecalho = `${limparTexto(v.modelo || "")} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")}`;
+      const cabecalho = `${limparTexto(v.modelo || "")} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")} - Cor: ${v.cor ? limparTexto(v.cor) : "não informada no cadastro"}`;
       const descricaoCompleta = limparTexto(v.descricao || "").substring(0, 500);
       return descricaoCompleta ? `${cabecalho}\n Detalhes do anúncio: ${descricaoCompleta}` : cabecalho;
     }).join("\n\n");
   }
   return estoqueAtual.map(v =>
-    `${limparTexto(v.modelo || "")} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")}`
+    `${limparTexto(v.modelo || "")} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")} - Cor: ${v.cor ? limparTexto(v.cor) : "não informada no cadastro"}`
   ).join("\n");
 }
 
@@ -2107,7 +2107,8 @@ REGRA CRÍTICA — NÃO ATENDE LIGAÇÕES: Este é um número de WhatsApp Busine
 REGRA CRÍTICA — NUNCA MENCIONAR NOMES: Nunca cite "Augusto" ou qualquer nome pessoal. Use sempre "nosso consultor" ou "nossa equipe".
 
 ${veiculoAtual ? `🚨 VEICULO EM DISCUSSAO NESTA CONVERSA: ${limparTexto(veiculoAtual.modelo || "")} ${veiculoAtual.ano || ""} - R$ ${Number(veiculoAtual.preco || 0).toLocaleString("pt-BR")}
-Este ja foi identificado como o veiculo em discussao nesta conversa (citado pelo cliente ou pelo anuncio de origem). Continue falando SOBRE ELE mesmo que o cliente mande uma mensagem curta, vaga ou generica ("vi agora", "e ai?", "qual cidade?", so um valor em R$, etc.) - mensagens vagas sao SEMPRE sobre este veiculo, nunca um convite pra trocar de assunto. So troque de veiculo se o cliente citar EXPLICITAMENTE outro modelo/marca pelo nome.` : ""}
+Este ja foi identificado como o veiculo em discussao nesta conversa (citado pelo cliente ou pelo anuncio de origem). Continue falando SOBRE ELE mesmo que o cliente mande uma mensagem curta, vaga ou generica ("vi agora", "e ai?", "qual cidade?", so um valor em R$, etc.) - mensagens vagas sao SEMPRE sobre este veiculo, nunca um convite pra trocar de assunto. So troque de veiculo se o cliente citar EXPLICITAMENTE outro modelo/marca pelo nome.
+🚨 REGRA CRÍTICA DE COR — ABSOLUTA, SEM EXCEÇÕES: Use EXATAMENTE a cor informada no campo "Cor" da linha do estoque correspondente a este veículo, logo abaixo. NUNCA invente, estime ou "chute" uma cor plausível. Se a linha do estoque mostrar "Cor: não informada no cadastro" (ou o campo vier vazio/nulo), diga ao cliente que essa informação não consta no cadastro e que vai confirmar com a equipe — NUNCA mencione uma cor que não esteja exatamente escrita ali.` : ""}
 
 ESTOQUE ATUAL (${ultimaAtualizacao || "carregando..."}):
 ${formatarEstoque(veiculoAtual ? limparTexto(veiculoAtual.modelo || "") : modeloMencionado)}
