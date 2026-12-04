@@ -215,6 +215,53 @@ async function notificarFalhaApiClaude(erro, contexto = "") {
   }
 }
 
+// Correcao 2026-12-04: a notificarFalhaApiClaude acima assume que qualquer erro com
+// e.response veio da Anthropic. Mas varios pontos do codigo usam o MESMO bloco try/catch
+// pra chamar a Anthropic E DEPOIS enviar a resposta pelo WhatsApp (Meta) — um erro no envio
+// via Meta tambem tem e.response e disparava esse MESMO alerta, formatado como se fosse um
+// problema de API key/credito da Anthropic, confundindo quem le o alerta. Esta funcao olha
+// a URL da requisicao que falhou pra identificar a origem real antes de logar/alertar.
+function origemErroApi(e) {
+  const url = e?.config?.url || "";
+  if (url.includes("api.anthropic.com")) return "Anthropic";
+  if (url.includes("graph.facebook.com")) return "Meta";
+  return "Desconhecida";
+}
+
+// Correcao 2026-12-04: funcao centralizada pra extrair o texto de uma resposta da API da
+// Anthropic. Antes, cada ponto de chamada fazia claude.data.content[0].text direto — isso
+// quebrava com "Cannot read properties of undefined" ou, pior, virava a string literal
+// "undefined" quando engolido por String(texto) em limparRespostaIA, e essa string era
+// enviada de verdade pro cliente pelo WhatsApp. Esta funcao valida o formato da resposta,
+// loga APENAS os tipos dos blocos recebidos e o stop_reason — nunca o telefone, nome ou
+// conteudo da mensagem do cliente — pra permitir diagnostico sem expor dados pessoais nos logs.
+function extrairTextoClaude(respostaClaude) {
+  const content = respostaClaude?.content;
+  const stopReason = respostaClaude?.stop_reason;
+  if (!Array.isArray(content) || content.length === 0) {
+    console.error(`[Anthropic] Resposta sem blocos de conteudo. stop_reason=${stopReason}`);
+    return null;
+  }
+  const tiposBlocos = content.map(b => (b && b.type) || "desconhecido").join(",");
+  const blocoTexto = content.find(b => b && b.type === "text" && typeof b.text === "string" && b.text.trim() !== "");
+  if (!blocoTexto) {
+    console.error(`[Anthropic] Nenhum bloco de texto valido na resposta. stop_reason=${stopReason}, blocos=[${tiposBlocos}]`);
+    return null;
+  }
+  return blocoTexto.text;
+}
+
+// Validacao final antes de qualquer envio ao WhatsApp ou gravacao no Supabase — ultima
+// barreira de seguranca contra "undefined"/"null"/vazio chegarem ao cliente, mesmo que
+// algum ponto do codigo no futuro volte a usar content[0].text direto.
+function respostaValidaParaEnvio(texto) {
+  if (typeof texto !== "string") return false;
+  const t = texto.trim();
+  if (t === "") return false;
+  if (t.toLowerCase() === "undefined" || t.toLowerCase() === "null") return false;
+  return true;
+}
+
 const MAX_TENTATIVAS_PENDENTE = 6;
 
 async function salvarMensagemPendente(telefone, texto) {
@@ -323,7 +370,10 @@ function ehMensagemSimples(texto) {
 }
 
 function limparRespostaIA(texto) {
-  return String(texto)
+  if (typeof texto !== "string" || texto.trim() === "") {
+    throw new Error("Resposta da IA vazia ou sem texto válido (recebido: " + JSON.stringify(texto) + ")");
+  }
+  return texto
     .replace(/\[SOLICITAR_FOTOS:[^\]]*\]/gi, "")
     .replace(/\[Sistema\b[^\]]*\]/gi, "")
     .replace(/\[instrução:[^\]]*\]/gi, "")
@@ -791,7 +841,11 @@ Texto atual: "${texto}"`
       },
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
     );
-    const jsonMatch = res.data.content[0].text.trim().match(/\{[\s\S]+\}/);
+    const textoIAProposta = extrairTextoClaude(res.data);
+    if (!textoIAProposta) {
+      throw new Error("[Anthropic] Resposta sem texto valido ao extrair pedido de desconto");
+    }
+    const jsonMatch = textoIAProposta.trim().match(/\{[\s\S]+\}/);
     const info = jsonMatch ? JSON.parse(jsonMatch[0]) : {};
 
     await salvarDescontoPendente(from, info);
@@ -816,8 +870,8 @@ Responda:
     console.log(`[Desconto] ✅ Consultor notificado. Resposta Meta:`, JSON.stringify(respostaMeta.data));
     return true;
   } catch (e) {
-    console.error("[Desconto] Erro:", e.message);
-    if (e.response) await notificarFalhaApiClaude(e, `Extração de pedido de desconto (${from})`);
+    console.error(`[Desconto] Erro (${origemErroApi(e)}):`, e.message);
+    if (e.response && origemErroApi(e) === "Anthropic") await notificarFalhaApiClaude(e, `Extração de pedido de desconto (${from})`);
     return false;
   }
 }
@@ -925,7 +979,12 @@ Texto: "${textos.slice(-5).join(" | ")}"`
       },
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
     );
-    const jsonMatch = res.data.content[0].text.trim().match(/\{[\s\S]+\}/);
+    const textoIAContexto = extrairTextoClaude(res.data);
+    if (!textoIAContexto) {
+      console.error("[Anthropic] extrairContextoConversa sem texto valido na resposta");
+      return { marcaTroca: null, modeloTroca: null, anoTroca: null, modeloBuscado: null, anoBuscado: null };
+    }
+    const jsonMatch = textoIAContexto.trim().match(/\{[\s\S]+\}/);
     if (!jsonMatch) return { marcaTroca: null, modeloTroca: null, anoTroca: null, modeloBuscado: null, anoBuscado: null };
     const json = JSON.parse(jsonMatch[0]);
     const resultado = {
@@ -938,7 +997,8 @@ Texto: "${textos.slice(-5).join(" | ")}"`
     if (from) cacheContextoConversa[from] = resultado;
     return resultado;
   } catch (e) {
-    if (e.response) await notificarFalhaApiClaude(e, "Extração de contexto da conversa");
+    console.error(`[Contexto] Erro (${origemErroApi(e)}):`, e.message);
+    if (e.response && origemErroApi(e) === "Anthropic") await notificarFalhaApiClaude(e, "Extração de contexto da conversa");
     return { marcaTroca: null, modeloTroca: null, anoTroca: null, modeloBuscado: null, anoBuscado: null };
   }
 }
@@ -1339,9 +1399,15 @@ async function gerarMensagemFollowUp(followup) {
       { model: "claude-haiku-4-5", max_tokens: 150, messages: [{ role: "user", content: (prompts[followup.motivo] || prompts.vai_pensar) + (followup.veiculo_interesse ? "" : "\n\nIMPORTANTE: nao sabemos qual veiculo especifico e o de interesse do cliente. NAO cite nem invente nenhuma marca ou modelo de carro por nome - fale de forma generica (\"nossos veiculos\", \"o carro que voce viu\").") + instrucaoFormato }] },
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
     );
-    return limparMensagemFollowUp(res.data.content[0].text);
+    const textoIAFollowUp = extrairTextoClaude(res.data);
+    if (!textoIAFollowUp) {
+      console.error(`[Anthropic] gerarMensagemFollowUp sem texto valido (telefone ${followup.telefone})`);
+      return null;
+    }
+    return limparMensagemFollowUp(textoIAFollowUp);
   } catch (e) {
-    if (e.response) await notificarFalhaApiClaude(e, `Geração de mensagem de follow-up (${followup.telefone})`);
+    console.error(`[FollowUp] Erro (${origemErroApi(e)}):`, e.message);
+    if (e.response && origemErroApi(e) === "Anthropic") await notificarFalhaApiClaude(e, `Geração de mensagem de follow-up (${followup.telefone})`);
     return null;
   }
 }
@@ -1796,13 +1862,17 @@ async function analisarImagem(mediaId, caption, from) {
       ]}] },
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
     );
-    const analise = res.data.content[0].text;
+    const analise = extrairTextoClaude(res.data);
+    if (!analise) {
+      console.error(`[Anthropic] analisarImagem sem texto valido (media ${mediaId})`);
+      return null;
+    }
 
     if (from) notificarFotoComAnalise(from, imageRes.data, mediaRes.data.mime_type || "image/jpeg", analise, caption).catch(() => {});
 
     return analise;
   } catch (e) {
-    if (e.response) {
+    if (e.response && origemErroApi(e) === "Anthropic") {
       await notificarFalhaApiClaude(e, `Análise de imagem (${from || "desconhecido"})`);
     } else {
       console.error(`[Foto→Análise] Falha ao baixar/processar mídia de ${from || "desconhecido"} (media ${mediaId}):`, e.message);
@@ -2266,7 +2336,9 @@ async function processarComandoConsultor(from, text) {
         { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
       );
 
-      const replySim = limparRespostaIA(claudeSim.data.content[0].text);
+      const textoSim = extrairTextoClaude(claudeSim.data);
+      if (!textoSim) throw new Error("[Anthropic] Resposta sem texto valido na simulacao de credito");
+      const replySim = limparRespostaIA(textoSim);
       conversas[telefoneCliente].push({ role: "assistant", content: replySim });
 
       await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
@@ -2276,8 +2348,8 @@ async function processarComandoConsultor(from, text) {
       await salvarMensagem(telefoneCliente, "sara", replySim);
       console.log(`[Crédito] ✅ Resultado enviado para ${telefoneCliente}`);
     } catch (e) {
-      console.error("[Crédito] Erro ao gerar/enviar resposta de simulação:", e.message);
-      if (e.response) await notificarFalhaApiClaude(e, `Resposta de simulação de crédito (${telefoneCliente})`);
+      console.error(`[Crédito] Erro (${origemErroApi(e)}) ao gerar/enviar resposta de simulação:`, e.message);
+      if (e.response && origemErroApi(e) === "Anthropic") await notificarFalhaApiClaude(e, `Resposta de simulação de crédito (${telefoneCliente})`);
     }
     return true;
   }
@@ -2314,13 +2386,15 @@ async function processarComandoConsultor(from, text) {
         },
         { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
       );
-      const replyTr = limparRespostaIA(claudeTr.data.content[0].text);
+      const textoTr = extrairTextoClaude(claudeTr.data);
+      if (!textoTr) throw new Error("[Anthropic] Resposta sem texto valido na confirmacao de troca");
+      const replyTr = limparRespostaIA(textoTr);
       conversas[telefoneAv].push({ role: "assistant", content: replyTr });
       await enviarTexto(telefoneAv, replyTr);
       await salvarMensagem(telefoneAv, "sara", replyTr);
     } catch (e) {
-      console.error("[Troca] Erro ao gerar/enviar resposta de troca:", e.message);
-      if (e.response) await notificarFalhaApiClaude(e, `Resposta de troca (${telefoneAv})`);
+      console.error(`[Troca] Erro (${origemErroApi(e)}) ao gerar/enviar resposta de troca:`, e.message);
+      if (e.response && origemErroApi(e) === "Anthropic") await notificarFalhaApiClaude(e, `Resposta de troca (${telefoneAv})`);
     }
     return true;
   }
@@ -2355,13 +2429,15 @@ async function processarComandoConsultor(from, text) {
         },
         { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
       );
-      const replyDv = limparRespostaIA(claudeDv.data.content[0].text);
+      const textoDv = extrairTextoClaude(claudeDv.data);
+      if (!textoDv) throw new Error("[Anthropic] Resposta sem texto valido ao perguntar valor de devolucao");
+      const replyDv = limparRespostaIA(textoDv);
       conversas[telefoneDv].push({ role: "assistant", content: replyDv });
       await enviarTexto(telefoneDv, replyDv);
       await salvarMensagem(telefoneDv, "sara", replyDv);
     } catch (e) {
-      console.error("[Devolver] Erro ao gerar/enviar resposta:", e.message);
-      if (e.response) await notificarFalhaApiClaude(e, `Resposta devolver (${telefoneDv})`);
+      console.error(`[Devolver] Erro (${origemErroApi(e)}) ao gerar/enviar resposta:`, e.message);
+      if (e.response && origemErroApi(e) === "Anthropic") await notificarFalhaApiClaude(e, `Resposta devolver (${telefoneDv})`);
     }
     return true;
   }
@@ -2411,7 +2487,9 @@ async function processarComandoConsultor(from, text) {
         { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
       );
 
-      let replyCP = limparRespostaIA(claudeCP.data.content[0].text);
+      const textoCP = extrairTextoClaude(claudeCP.data);
+      if (!textoCP) throw new Error("[Anthropic] Resposta sem texto valido ao enviar contraproposta");
+      let replyCP = limparRespostaIA(textoCP);
       replyCP = await bloquearSeParcelaSemSimulacaoReal(telefoneClienteCP, replyCP);
       conversas[telefoneClienteCP].push({ role: "assistant", content: replyCP });
 
@@ -2422,8 +2500,8 @@ async function processarComandoConsultor(from, text) {
       await salvarMensagem(telefoneClienteCP, "sara", replyCP);
       console.log(`[Contraproposta] ✅ Valor ${valorContraproposta} enviado para ${telefoneClienteCP}`);
     } catch (e) {
-      console.error("[Contraproposta] Erro ao gerar/enviar resposta:", e.message);
-      if (e.response) await notificarFalhaApiClaude(e, `Envio de contraproposta (${telefoneClienteCP})`);
+      console.error(`[Contraproposta] Erro (${origemErroApi(e)}) ao gerar/enviar resposta:`, e.message);
+      if (e.response && origemErroApi(e) === "Anthropic") await notificarFalhaApiClaude(e, `Envio de contraproposta (${telefoneClienteCP})`);
     }
     return true;
   }
@@ -2479,7 +2557,9 @@ async function processarComandoConsultor(from, text) {
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
     );
 
-    let reply = limparRespostaIA(claude.data.content[0].text);
+    const textoAN = extrairTextoClaude(claude.data);
+    if (!textoAN) throw new Error("[Anthropic] Resposta sem texto valido apos autorizar/negar desconto");
+    let reply = limparRespostaIA(textoAN);
     reply = await bloquearSeParcelaSemSimulacaoReal(telefoneCliente, reply);
     conversas[telefoneCliente].push({ role: "assistant", content: reply });
 
@@ -2491,8 +2571,8 @@ async function processarComandoConsultor(from, text) {
     await salvarMensagem(telefoneCliente, "sara", reply);
     console.log(`[Desconto] ${autorizado ? "✅ Autorizado" : "❌ Negado"} para ${telefoneCliente}`);
   } catch (e) {
-    console.error("[Desconto] Erro ao gerar/enviar resposta:", e.message);
-    if (e.response) await notificarFalhaApiClaude(e, `Resposta após autorizar/negar desconto (${telefoneCliente})`);
+    console.error(`[Desconto] Erro (${origemErroApi(e)}) ao gerar/enviar resposta:`, e.message);
+    if (e.response && origemErroApi(e) === "Anthropic") await notificarFalhaApiClaude(e, `Resposta após autorizar/negar desconto (${telefoneCliente})`);
   }
   return true;
 }
@@ -2992,8 +3072,11 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
     );
 
-    const replyRaw = claude.data.content[0].text;
-    let reply = limparRespostaIA(replyRaw);
+    const textoPrincipal = extrairTextoClaude(claude.data);
+    if (!textoPrincipal) {
+      throw new Error("[Anthropic] Resposta da IA sem conteudo de texto (stop_reason: " + (claude.data?.stop_reason || "desconhecido") + ")");
+    }
+    let reply = limparRespostaIA(textoPrincipal);
     if (!clienteAindaTemPendente) {
       const veiculoDaProposta = encontrarVeiculoNoContexto(text, conversas[from], estoqueAtual);
       const respostaBloqueada = await verificarPropostaForaDoPreco(from, reply, veiculoDaProposta);
@@ -3002,6 +3085,14 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     reply = await bloquearSeParcelaSemSimulacaoReal(from, reply);
     reply = bloquearPromessaEstoqueFuturo(reply);
     reply = bloquearAdjetivoZeradoComKmAlto(reply, todosTextos.join(" "));
+
+    // Ultima barreira antes de enviar/salvar: mesmo passando pela extracao e pelo
+    // limparRespostaIA acima, confere de novo que o texto final nao virou "undefined",
+    // "null" ou vazio por causa de algum dos bloqueios/filtros aplicados logo acima.
+    if (!respostaValidaParaEnvio(reply)) {
+      throw new Error("[Anthropic] Resposta final invalida apos filtros (recebido: " + JSON.stringify(reply) + ")");
+    }
+
     conversas[from].push({ role: "assistant", content: reply });
 
     const respMeta = await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
@@ -3013,10 +3104,10 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     console.log(`Resposta para ${from}: ${reply}`);
     await salvarMensagem(from, "sara", reply, wamidReply);
   } catch (e) {
-    console.error(`[Resposta principal] Erro ao gerar/enviar resposta para ${from}:`, e.message);
+    console.error(`[Resposta principal] Erro (${origemErroApi(e)}) ao gerar/enviar resposta para ${from}:`, e.message);
     if (e.response) {
       console.error("Detalhe:", JSON.stringify(e.response.data));
-      await notificarFalhaApiClaude(e, `Resposta principal ao cliente (${from})`);
+      if (origemErroApi(e) === "Anthropic") await notificarFalhaApiClaude(e, `Resposta principal ao cliente (${from})`);
     }
     const tentativas = (tentativasAnteriores || 0) + 1;
     if (tentativas <= MAX_TENTATIVAS_PENDENTE) {
