@@ -2329,7 +2329,8 @@ async function processarComandoConsultor(from, text) {
       const claudeSim = await axios.post("https://api.anthropic.com/v1/messages",
         {
           model: "claude-sonnet-5-5",
-          max_tokens: 500,
+          max_tokens: 1500,
+          thinking: { type: "between_tools" },
           system: SYSTEM_PROMPT(null, aprendizadosExtraSim, null, false),
           messages: conversas[telefoneCliente]
         },
@@ -2380,7 +2381,8 @@ async function processarComandoConsultor(from, text) {
         "https://api.anthropic.com/v1/messages",
         {
           model: "claude-sonnet-5-5",
-          max_tokens: 500,
+          max_tokens: 1500,
+          thinking: { type: "between_tools" },
           system: SYSTEM_PROMPT(null, aprendizadosExtraTr, null, false),
           messages: conversas[telefoneAv]
         },
@@ -2423,7 +2425,8 @@ async function processarComandoConsultor(from, text) {
         "https://api.anthropic.com/v1/messages",
         {
           model: "claude-sonnet-5-5",
-          max_tokens: 500,
+          max_tokens: 1500,
+          thinking: { type: "between_tools" },
           system: SYSTEM_PROMPT(null, aprendizadosExtraDv, null, false),
           messages: conversas[telefoneDv]
         },
@@ -2480,7 +2483,8 @@ async function processarComandoConsultor(from, text) {
       const claudeCP = await axios.post("https://api.anthropic.com/v1/messages",
         {
           model: "claude-sonnet-5-5",
-          max_tokens: 500,
+          max_tokens: 1500,
+          thinking: { type: "between_tools" },
           system: SYSTEM_PROMPT(null, aprendizadosExtraCP, null, false),
           messages: conversas[telefoneClienteCP]
         },
@@ -2550,7 +2554,8 @@ async function processarComandoConsultor(from, text) {
     const claude = await axios.post("https://api.anthropic.com/v1/messages",
       {
         model: "claude-sonnet-5-5",
-        max_tokens: 500,
+        max_tokens: 1500,
+        thinking: { type: "between_tools" },
         system: SYSTEM_PROMPT(null, aprendizadosExtra, null, false),
         messages: conversas[telefoneCliente]
       },
@@ -3065,7 +3070,8 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     const claude = await axios.post("https://api.anthropic.com/v1/messages",
       {
         model: "claude-sonnet-5-5",
-        max_tokens: 500,
+        max_tokens: 1500,
+        thinking: { type: "between_tools" },
         system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual),
         messages: conversas[from].slice(-30)
       },
