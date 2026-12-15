@@ -3733,7 +3733,7 @@ app.post("/notificar-lead", async (req, res) => {
     res.status(500).json({ erro: e.message });
   }
 });
-app.post("/notificar-post-publicado", async (req, res) => {
+app.post("/notificar-post-publicado", exigirToken, async (req, res) => {
   try {
     const { veiculo, instagram_ok, facebook_ok } = req.body;
     const igOk = instagram_ok === true || instagram_ok === "true";
