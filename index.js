@@ -122,6 +122,15 @@ testarSupabase();
 
 let estoqueAtual = [];
 let ultimaAtualizacao = null;
+// Horario do CRM: o banco grava em UTC sem fuso ("2026-12-17T12:42:01") e o servidor roda em UTC.
+// dataBanco() le esse valor como UTC; FUSO_BR faz a tela mostrar o horario de Brasilia.
+const FUSO_BR = "America/Sao_Paulo";
+function dataBanco(v) {
+  if (!v) return null;
+  if (v instanceof Date) return v;
+  const s = String(v);
+  return new Date(/[zZ]|[+-]\d{2}:?\d{2}$/.test(s) ? s : s.replace(" ", "T") + "Z");
+}
 const conversas = {};
 const mensagensProcessadas = new Set();
 const fipeCache = {};
@@ -1759,7 +1768,7 @@ async function sincronizarEstoque() {
         cor: v.cor
       })).filter(v => v.modelo && v.preco);
 
-      ultimaAtualizacao = new Date().toLocaleString("pt-BR");
+      ultimaAtualizacao = new Date().toLocaleString("pt-BR", { timeZone: FUSO_BR });
       console.log(`[Estoque] ✅ ${estoqueAtual.length} veículos do Supabase | ${ultimaAtualizacao}`);
       return;
     }
@@ -1772,7 +1781,7 @@ async function sincronizarEstoque() {
     const veiculos = await buscarEstoqueInstagram();
     if (veiculos.length > 0) {
       estoqueAtual = veiculos;
-      ultimaAtualizacao = new Date().toLocaleString("pt-BR");
+      ultimaAtualizacao = new Date().toLocaleString("pt-BR", { timeZone: FUSO_BR });
       console.log(`[Estoque] ✅ ${veiculos.length} veículos do Instagram (fallback) | ${ultimaAtualizacao}`);
     }
   } catch (e) { console.error("[Estoque] Erro Instagram:", e.message); }
@@ -2466,7 +2475,7 @@ async function processarComandoConsultor(from, text) {
 
     await limparDescontoPendente();
 
-    const registroContraproposta = `[Sistema: nosso consultor NÃO aceitou o valor pedido pelo cliente, mas fez uma CONTRAPROPOSTA de ${valorContraproposta} em ${new Date().toLocaleString("pt-BR")}. Informe esse valor ao cliente de forma natural, como uma condição especial que conseguimos negociar (não diga que é "contraproposta", apenas comunique o valor como a melhor condição possível). Pergunte se ele topa fechar nessas condições.]`;
+    const registroContraproposta = `[Sistema: nosso consultor NÃO aceitou o valor pedido pelo cliente, mas fez uma CONTRAPROPOSTA de ${valorContraproposta} em ${new Date().toLocaleString("pt-BR", { timeZone: FUSO_BR })}. Informe esse valor ao cliente de forma natural, como uma condição especial que conseguimos negociar (não diga que é "contraproposta", apenas comunique o valor como a melhor condição possível). Pergunte se ele topa fechar nessas condições.]`;
     await salvarMensagem(telefoneClienteCP, "sistema", registroContraproposta);
 
     if (!conversas[telefoneClienteCP]) {
@@ -2532,8 +2541,8 @@ async function processarComandoConsultor(from, text) {
   await limparDescontoPendente();
 
   const registroDesconto = autorizado
-    ? `[Sistema: desconto AUTORIZADO pelo consultor em ${new Date().toLocaleString("pt-BR")}. Sarah já confirmou ao cliente que conseguimos a condição especial${valorSolicitado ? ` de R$ ${valorSolicitado}` : " combinada"}. NUNCA negar que o desconto foi aprovado. Se o cliente perguntar, confirmar que sim, o desconto foi aprovado.]`
-    : `[Sistema: desconto NEGADO pelo consultor em ${new Date().toLocaleString("pt-BR")}. Sarah já informou ao cliente que o preço está firme${valorMinimo ? `, mas que o valor mínimo possível para esse veículo é R$ ${valorMinimo}` : ""}.]`;
+    ? `[Sistema: desconto AUTORIZADO pelo consultor em ${new Date().toLocaleString("pt-BR", { timeZone: FUSO_BR })}. Sarah já confirmou ao cliente que conseguimos a condição especial${valorSolicitado ? ` de R$ ${valorSolicitado}` : " combinada"}. NUNCA negar que o desconto foi aprovado. Se o cliente perguntar, confirmar que sim, o desconto foi aprovado.]`
+    : `[Sistema: desconto NEGADO pelo consultor em ${new Date().toLocaleString("pt-BR", { timeZone: FUSO_BR })}. Sarah já informou ao cliente que o preço está firme${valorMinimo ? `, mas que o valor mínimo possível para esse veículo é R$ ${valorMinimo}` : ""}.]`;
   await salvarMensagem(telefoneCliente, "sistema", registroDesconto);
 
   const msgSistema = autorizado
@@ -3210,7 +3219,7 @@ app.get("/followups", async (req, res) => {
     const itensHtml = lista.map(f => {
       const numero = String(f.telefone || "").replace(/\D/g, "");
       const formatado = numero.length >= 12 ? `(${numero.slice(2,4)}) ${numero.slice(4,9)}-${numero.slice(9)}` : f.telefone;
-      const agendado = f.agendado_para ? new Date(f.agendado_para) : null;
+      const agendado = f.agendado_para ? dataBanco(f.agendado_para) : null;
       const venceu = agendado && agendado <= agora;
       const cor = motivoCor[f.motivo] || "#888";
       const labelBase = motivoLabel[f.motivo] || f.motivo;
@@ -3231,8 +3240,8 @@ ${statusBadge}
 </div>
 <div style="font-size:11px;color:${cor};margin-bottom:4px">${label}</div>
 <div style="font-size:10px;color:#555">
-Agendado: ${agendado ? agendado.toLocaleString("pt-BR") : "—"} |
-Criado: ${new Date(f.criado_em).toLocaleString("pt-BR")}
+Agendado: ${agendado ? agendado.toLocaleString("pt-BR", { timeZone: FUSO_BR }) : "—"} |
+Criado: ${dataBanco(f.criado_em).toLocaleString("pt-BR", { timeZone: FUSO_BR })}
 </div>
 ${!f.enviado ? `
 <form action="/followups/disparar" method="POST" style="margin-top:8px;display:flex;gap:6px">
@@ -3661,7 +3670,7 @@ app.get("/painel/alertas", async (req, res) => {
     const alertas = data || [];
     let itensHtml = alertas.map(a => {
       const texto = String(a.texto || '').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\n/g,'<br>');
-      const hora = a.criado_em ? new Date(a.criado_em).toLocaleString('pt-BR') : '';
+      const hora = a.criado_em ? dataBanco(a.criado_em).toLocaleString('pt-BR', { timeZone: FUSO_BR }) : '';
       return '<div style="background:' + (a.visualizado ? '#161616' : '#2a1a00') + ';border:1px solid ' + (a.visualizado ? '#222' : '#f0a500') + ';border-radius:8px;padding:12px;margin-bottom:10px">' +
         '<div style="font-size:13px;color:#ddd;line-height:1.5">' + texto + '</div>' +
         '<div style="font-size:10px;color:#666;margin-top:6px">' + hora + '</div>' +
@@ -3835,7 +3844,7 @@ app.get("/painel/lista", async (req, res) => {
     let itens = conversas.map(c => {
       const tel = String(c.from || '');
       const msg = String(c.ultimaMensagem || '').substring(0, 60);
-      const hora = c.ultimaAtividade ? new Date(c.ultimaAtividade).toLocaleTimeString('pt-BR', {hour:'2-digit',minute:'2-digit'}) : '';
+      const hora = c.ultimaAtividade ? dataBanco(c.ultimaAtividade).toLocaleTimeString('pt-BR', {hour:'2-digit',minute:'2-digit',timeZone:FUSO_BR}) : '';
       return '<a href="/painel/chat/' + tel + '" style="display:block;padding:12px 16px;border-bottom:1px solid #141414;text-decoration:none;' + (c.naoLida > 0 ? 'border-left:3px solid #f44336' : '') + '">' +
         '<div style="font-size:13px;font-weight:600;color:#fff">' + (c.formatado || tel) + (c.naoLida > 0 ? ' <span style="background:#f44336;color:#fff;font-size:10px;padding:1px 5px;border-radius:8px">' + c.naoLida + '</span>' : '') + '</div>' +
         '<div style="font-size:11px;color:#555;margin-top:2px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">' + msg + '</div>' +
@@ -3887,13 +3896,13 @@ app.get("/painel/chat/:tel", async (req, res) => {
     let ultimaDataRenderizada = null;
     for (const m of mensagens) {
       const tipo = m.tipo || 'client';
-      const dataObjMsg = m.criado_em ? new Date(m.criado_em) : null;
-      const dataLabel = dataObjMsg ? dataObjMsg.toLocaleDateString('pt-BR', {day:'2-digit',month:'2-digit',year:'2-digit'}) : '';
+      const dataObjMsg = m.criado_em ? dataBanco(m.criado_em) : null;
+      const dataLabel = dataObjMsg ? dataObjMsg.toLocaleDateString('pt-BR', {day:'2-digit',month:'2-digit',year:'2-digit',timeZone:FUSO_BR}) : '';
       if (dataLabel && dataLabel !== ultimaDataRenderizada) {
         msgsHtml += '<div style="text-align:center;margin:14px 0"><span style="background:#1a1a1a;color:#777;font-size:10px;padding:3px 12px;border-radius:10px;letter-spacing:.3px">' + dataLabel + '</span></div>';
         ultimaDataRenderizada = dataLabel;
       }
-      const hora = dataObjMsg ? dataObjMsg.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}) : '';
+      const hora = dataObjMsg ? dataObjMsg.toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit',timeZone:FUSO_BR}) : '';
       const alinha = tipo === 'client' || tipo === 'client_foto' ? 'flex-start' : 'flex-end';
       const bg = (tipo === 'client' || tipo === 'client_foto') ? '#1e1e1e' : tipo === 'sara' || tipo === 'sara_fotos' ? '#1a3a1a' : tipo === 'sistema' ? '#1a1a2e' : '#2a1a00';
       const cor = (tipo === 'client' || tipo === 'client_foto') ? '#ddd' : tipo === 'sara' || tipo === 'sara_fotos' ? '#b8e6b8' : tipo === 'sistema' ? '#555' : '#f0c060';
