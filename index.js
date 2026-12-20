@@ -2288,9 +2288,110 @@ function ehConsultor(from) {
   return digitos(from) === digitos(NUMERO_AUGUSTO);
 }
 
+// ===== Anúncio -> carros (2026-12-20) =====
+// Um anuncio com varios carros (Reels/Stories de campanha) chega so com o numero do anuncio
+// (referral.source_id) e um titulo generico. A tabela anuncios_veiculos guarda quais carros
+// cada anuncio mostra. Quando chega um lead de anuncio sem cadastro, o consultor recebe um
+// aviso com o comando pronto: ANUNCIO <id> <codigos/placas/modelos separados por virgula>.
+// ANUNCIOS lista os ultimos cadastrados. Tabela: public.anuncios_veiculos.
+const anunciosJaAvisados = new Set();
+function normalizarBusca(s) {
+  return String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+}
+async function resolverItemAnuncio(item) {
+  const bruto = String(item || "").trim();
+  if (!bruto) return { item: bruto, ids: [] };
+  const placa = bruto.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (/^[A-Z]{3}\d[A-Z0-9]\d{2}$/.test(placa)) {
+    const { data, error } = await supabase.from("veiculos").select("id, placa").in("status", ["disponivel"]).not("placa", "is", null);
+    if (!error && data) {
+      const achou = data.filter(v => String(v.placa || "").toUpperCase().replace(/[^A-Z0-9]/g, "") === placa);
+      if (achou.length) return { item: bruto, ids: achou.map(v => v.id) };
+    }
+  }
+  const tokens = normalizarBusca(bruto).split(" ").filter(Boolean);
+  const candidatos = estoqueAtual.filter(v => {
+    const alvo = normalizarBusca(`${v.modelo} ${v.ano || ""}`);
+    return tokens.every(t => alvo.split(" ").some(p => p === t || (t.length >= 3 && p.startsWith(t))));
+  });
+  if (candidatos.length === 1) return { item: bruto, ids: [candidatos[0].id] };
+  if (candidatos.length > 1) return { item: bruto, ids: [], ambiguo: candidatos.slice(0, 4).map(v => `${limparTexto(v.modelo)} ${v.ano || ""}`) };
+  return { item: bruto, ids: [] };
+}
+async function cadastrarAnuncioVeiculos(sourceId, textoCarros) {
+  const itens = String(textoCarros || "").split(/[,;\n]+/).map(s => s.trim()).filter(Boolean);
+  const resultados = [];
+  for (const it of itens) resultados.push(await resolverItemAnuncio(it));
+  const ids = [...new Set(resultados.flatMap(r => r.ids))];
+  const { error } = await supabase.from("anuncios_veiculos").upsert(
+    { source_id: sourceId, texto_cadastro: textoCarros, veiculo_ids: ids, atualizado_em: new Date().toISOString() },
+    { onConflict: "source_id" });
+  if (error) throw new Error(error.message);
+  return { ids, resultados };
+}
+async function buscarCarrosDoAnuncio(sourceId) {
+  if (!sourceId) return null;
+  try {
+    const { data, error } = await supabase.from("anuncios_veiculos").select("source_id, veiculo_ids").eq("source_id", String(sourceId)).limit(1);
+    if (error) { console.error("[AnuncioCarros] Erro ao buscar:", error.message); return null; }
+    const linha = data?.[0];
+    if (!linha) return null;
+    const ids = Array.isArray(linha.veiculo_ids) ? linha.veiculo_ids.map(String) : [];
+    return { cadastrado: ids.length > 0, carros: estoqueAtual.filter(v => ids.includes(String(v.id))), totalCadastrados: ids.length };
+  } catch (e) { console.error("[AnuncioCarros] Exceção:", e.message); return null; }
+}
+async function avisarAnuncioSemCarros(sourceId, headline, from) {
+  if (!sourceId || anunciosJaAvisados.has(String(sourceId))) return;
+  anunciosJaAvisados.add(String(sourceId));
+  try {
+    // Linha vazia marca "ja avisado" mesmo depois de reiniciar; nao sobrescreve cadastro existente.
+    const { data, error } = await supabase.from("anuncios_veiculos")
+      .upsert({ source_id: String(sourceId), titulo: headline || null }, { onConflict: "source_id", ignoreDuplicates: true })
+      .select("source_id");
+    if (error) { console.error("[AnuncioCarros] Erro ao marcar aviso:", error.message); return; }
+    if (!data || data.length === 0) return; // ja existia
+    const numero = String(from).replace(/\D/g, "");
+    await enviarTexto(NUMERO_AUGUSTO,
+      `📢 *Lead de anúncio sem carros cadastrados*\nAnúncio: ${headline || "sem título"}\nCliente: +${numero}\n\nPara a Sara saber quais carros esse anúncio mostra, responda com os carros (placa, ou modelo e ano) separados por vírgula:\n\nANUNCIO ${sourceId} Compass 2021, Onix 2019, ABC1D23`);
+    console.log(`[AnuncioCarros] Aviso de anúncio sem cadastro enviado (${sourceId})`);
+  } catch (e) { console.error("[AnuncioCarros] Erro ao avisar:", e.message); }
+}
+function notaCarrosDoAnuncio(carros) {
+  const lista = carros.map(v => `- ${limparTexto(v.modelo)} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")}`).join("\n");
+  if (carros.length === 1) {
+    return `[Sistema: este cliente chegou via anúncio patrocinado do Instagram/Facebook que mostra este carro:\n${lista}\nJá mencione ele na sua resposta, sem perguntar qual carro o cliente viu.]`;
+  }
+  return `[Sistema: este cliente chegou via anúncio patrocinado do Instagram/Facebook (Reels/Stories de campanha) que mostra ESTES carros:\n${lista}\nNa primeira resposta, depois da saudação, cite esses carros de forma curta (modelo, ano e preço) e pergunte qual deles chamou a atenção. Trabalhe a conversa em cima desses carros; só ofereça outros do estoque se o cliente pedir ou se nenhum deles servir.]`;
+}
+async function processarComandoAnuncio(text) {
+  const m = String(text).trim().match(/^AN[UÚ]NCIOS?\b\s*(\S+)?\s*([\s\S]*)$/i);
+  if (!m) return false;
+  if (!m[1]) {
+    const { data, error } = await supabase.from("anuncios_veiculos").select("source_id, titulo, texto_cadastro, veiculo_ids").order("atualizado_em", { ascending: false, nullsFirst: false }).limit(10);
+    const linhas = error ? `Erro: ${error.message}` : (data || []).map(a => `• ${a.source_id}${a.titulo ? ` (${a.titulo})` : ""}: ${a.texto_cadastro ? `${a.texto_cadastro} → ${(a.veiculo_ids || []).length} carro(s)` : "SEM CARROS"}`).join("\n") || "Nenhum anúncio cadastrado.";
+    await enviarTexto(NUMERO_AUGUSTO, `📢 *Anúncios*\n${linhas}`);
+    return true;
+  }
+  if (!m[2].trim()) {
+    await enviarTexto(NUMERO_AUGUSTO, `Faltou a lista de carros. Exemplo:\nANUNCIO ${m[1]} Compass 2021, Onix 2019, ABC1D23`);
+    return true;
+  }
+  try {
+    const { ids, resultados } = await cadastrarAnuncioVeiculos(m[1], m[2].trim());
+    const nomes = estoqueAtual.filter(v => ids.includes(String(v.id)) || ids.includes(v.id)).map(v => `✅ ${limparTexto(v.modelo)} ${v.ano || ""}`);
+    const problemas = resultados.filter(r => r.ids.length === 0).map(r => r.ambiguo ? `⚠️ "${r.item}" bate com vários: ${r.ambiguo.join(" | ")}` : `❌ "${r.item}" não achei no estoque`);
+    await enviarTexto(NUMERO_AUGUSTO, `📢 Anúncio ${m[1]} cadastrado com ${ids.length} carro(s).\n${[...nomes, ...problemas].join("\n")}${problemas.length ? "\n\nPara corrigir, mande o comando de novo com a lista completa." : ""}`);
+  } catch (e) {
+    await enviarTexto(NUMERO_AUGUSTO, `❌ Não consegui cadastrar o anúncio: ${e.message}`);
+  }
+  return true;
+}
+
 async function processarComandoConsultor(from, text) {
   if (!ehConsultor(from)) return false;
   const t = text.trim().toUpperCase();
+
+  if (/^AN[UÚ]NCIOS?\b/i.test(text.trim())) return await processarComandoAnuncio(text);
 
   const ehComando = t === "PENDENCIAS" || t === "AUTORIZO" || t === "NEGO" ||
     t.startsWith("AUTORIZO ") || t.startsWith("NEGO ") || /^SIMULA[CÇ][AÃ]O\s/i.test(text) ||
@@ -3448,6 +3549,17 @@ app.post("/webhook", async (req, res) => {
         (body ? `Descrição: "${body}". ` : "") +
         `Use essas informações para identificar qual veículo do estoque corresponde a esse anúncio e já mencione ele na sua resposta, sem precisar perguntar qual carro o cliente viu.]`;
       console.log(`[Referral] Anúncio detectado de ${from}: ${headline || body || "sem título"}`);
+      // 2026-12-20 (pedido do Augusto): anuncio com varios carros -> lista cadastrada em
+      // public.anuncios_veiculos. So isso muda na Sara; o resto do atendimento fica igual.
+      const sourceIdAnuncio = referral.source_id ? String(referral.source_id) : null;
+      console.log(`[Referral] Dados do anúncio de ${from}: ${JSON.stringify({ source_id: sourceIdAnuncio, source_url: referral.source_url || null, media_type: referral.media_type || null })}`);
+      const anuncioCarros = await buscarCarrosDoAnuncio(sourceIdAnuncio);
+      if (anuncioCarros?.carros?.length) {
+        textoReferral = notaCarrosDoAnuncio(anuncioCarros.carros);
+        console.log(`[AnuncioCarros] Lead de ${from} pelo anúncio ${sourceIdAnuncio}: ${anuncioCarros.carros.length} carro(s) do anúncio`);
+      } else if (!body.trim() && sourceIdAnuncio && !anuncioCarros?.cadastrado) {
+        avisarAnuncioSemCarros(sourceIdAnuncio, headline, from).catch(() => {});
+      }
       try {
         await supabase.from("clientes").upsert({ telefone: from, anuncio_referral: resumoReferral }, { onConflict: "telefone" });
       } catch (e) { console.error("[Referral] Erro ao salvar:", e.message); }
