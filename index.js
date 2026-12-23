@@ -1604,7 +1604,7 @@ async function processarFollowUpsPendentes() {
 
         await supabase.from("followups").update({ enviado: true }).eq("id", followup.id);
         await salvarMensagem(followup.telefone, "sara", mensagem);
-        if (!conversas[followup.telefone]) conversas[followup.telefone] = [];
+        marcarConversaParcial(followup.telefone);
         conversas[followup.telefone].push({ role: "assistant", content: mensagem });
         await notificarAugusto(followup.telefone, `[FollowUp]: ${mensagem}`, false);
 
@@ -2885,6 +2885,30 @@ async function processarComandoConsultor(from, text) {
   return true;
 }
 
+// Correção 23/12/2026 (noite): quando o consultor mandava algo pelo painel (ou saía um
+// follow-up) antes de o histórico estar na memória — por exemplo depois de um deploy —,
+// a conversa era criada vazia, só com essa mensagem. Na próxima mensagem do cliente a
+// Sara não via o histórico: esquecia que a simulação já tinha sido feita e pedia tudo
+// de novo (caso de 23/12, cliente do Voyage). Agora essa conversa fica marcada como
+// parcial e é recarregada do banco antes de responder.
+function marcarConversaParcial(tel) {
+  if (!conversas[tel]) {
+    conversas[tel] = [];
+    conversas[tel].parcial = true;
+  }
+}
+
+// Simulação já encaminhada nos últimos 7 dias (consulta o banco, não a memória).
+async function temSimulacaoRecente(tel) {
+  try {
+    const desde = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const { data } = await supabase.from("simulacoes_credito").select("id").eq("telefone", tel).gte("criado_em", desde).limit(1);
+    return Array.isArray(data) && data.length > 0;
+  } catch (e) {
+    return false;
+  }
+}
+
 async function processarMensagem(from, text, tentativasAnteriores = 0) {
   if (!text || typeof text !== "string") return;
 
@@ -2900,7 +2924,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
   const primeiraVez = !ultimaNotificacao[from];
   const ehRetry = tentativasAnteriores > 0;
 
-  if (!conversas[from]) {
+  if (!conversas[from] || conversas[from].parcial) {
     try {
       const msgs = await buscarMensagens(from);
       if (msgs.length > 0) {
@@ -3038,7 +3062,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
         return;
       }
       const nomeDigitado = text.trim();
-      const palavrasNaoNome = ["entrada", "parcela", "financi", "desconto", "preço", "preco", "valor", "restante", "seria", "quero", "queria", "gostaria", "consegue", "consigo", "aguardo", "aguardando", "imagens", "espero", "esperando", "então", "entao", "beleza", "obrigado", "obrigada", "posso", "preciso", "foto", "fotos"];
+      const palavrasNaoNome = ["entrada", "parcela", "financi", "desconto", "preço", "preco", "valor", "restante", "seria", "quero", "queria", "gostaria", "consegue", "consigo", "aguardo", "aguardando", "imagens", "espero", "esperando", "então", "entao", "beleza", "obrigado", "obrigada", "posso", "preciso", "foto", "fotos", "completo", "completa", "conheço", "conheco"];
       // Correcao 2026-11-02: palavras de frase/dia da semana que indicam que o cliente
       // mandou uma frase e nao um nome (caso telefone 51993***038: "Sábado vou ir aí na
       // loja" foi aceito como nome completo porque nao batia com nenhum termo da lista
@@ -3420,7 +3444,9 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
 
     // Correção 23/12/2026: se a IA ofereceu a simulação e pediu dados, a coleta estruturada
     // começa aqui, pra os dados serem salvos e o consultor avisado (ver iaPediuDadosDeSimulacao).
-    if (!coletaCredito[from] && iaPediuDadosDeSimulacao(reply) && !simulacaoJaEncaminhadaNaConversa(conversas[from])) {
+    // Correção 23/12 (noite): também não recomeça se o banco já tem simulação desse
+    // cliente nos últimos 7 dias, mesmo que o histórico da memória esteja incompleto.
+    if (!coletaCredito[from] && iaPediuDadosDeSimulacao(reply) && !simulacaoJaEncaminhadaNaConversa(conversas[from]) && !(await temSimulacaoRecente(from))) {
       const veiculoDaSimulacao = encontrarVeiculoNoContexto(text, conversas[from], estoqueAtual);
       coletaCredito[from] = { etapa: "nome" };
       if (veiculoDaSimulacao) coletaCredito[from].veiculo = `${limparTexto(veiculoDaSimulacao.modelo)} ${veiculoDaSimulacao.ano || ""}`.trim();
@@ -4422,7 +4448,7 @@ app.post("/painel/enviar-fotos", async (req, res) => {
   try {
     console.log(`[Painel Fotos] Enviando ${veiculo.fotos.length} fotos do ${veiculo.modelo} para ${tel}`);
     await enviarFotosVeiculo(tel, veiculo);
-    if (!conversas[tel]) conversas[tel] = [];
+    marcarConversaParcial(tel);
     conversas[tel].push({ role: "user", content: `[Sistema: fotos enviadas do ${limparTexto(veiculo.modelo)} pelo consultor via painel]` });
     res.redirect("/painel/chat/" + tel);
   } catch (e) {
@@ -4458,7 +4484,7 @@ app.post("/painel/enviar-video", uploadMiddleware.single("video"), async (req, r
     await enviarWhatsApp(tel, corpo);
 
     await salvarMensagem(tel, "intervencao", `[Vídeo enviado: ${legenda || videoUrl}]`);
-    if (!conversas[tel]) conversas[tel] = [];
+    marcarConversaParcial(tel);
     conversas[tel].push({ role: "assistant", content: `[Sistema: vídeo enviado pelo consultor via painel]` });
     console.log(`[Vídeo] ✅ Enviado para ${tel}`);
     res.redirect("/painel/chat/" + tel);
@@ -4479,7 +4505,7 @@ app.post("/painel/enviar", async (req, res) => {
       );
       console.log(`[Painel] ✅ Enviado! Resposta Meta:`, JSON.stringify(resp.data));
       const wamid = resp.data?.messages?.[0]?.id || null;
-      if (!conversas[tel]) conversas[tel] = [];
+      marcarConversaParcial(tel);
       conversas[tel].push({ role: "assistant", content: texto });
       await salvarMensagem(tel, "intervencao", texto, wamid);
       await marcarIntervencaoManual(tel);
@@ -4512,7 +4538,7 @@ app.post("/painel/iniciar-contato", async (req, res) => {
       const textoRegistro = `[Template de contato manual enviado: ${veiculoTexto}]`;
       await salvarMensagem(telefone, "intervencao", textoRegistro);
       await atualizarEstagio(telefone, "quente", veiculoTexto);
-      if (!conversas[telefone]) conversas[telefone] = [];
+      marcarConversaParcial(telefone);
       conversas[telefone].push({ role: "assistant", content: textoRegistro });
       res.json({ ok: true });
     } else {
@@ -4532,7 +4558,7 @@ app.post("/painel/template", async (req, res) => {
     const enviou = await enviarMensagemTemplate(tel, TEMPLATE_FOLLOWUP, [veiculo]);
     if (enviou) {
       const textoRegistro = `[Template ${TEMPLATE_FOLLOWUP} enviado manualmente: ${veiculo}]`;
-      if (!conversas[tel]) conversas[tel] = [];
+      marcarConversaParcial(tel);
       conversas[tel].push({ role: "assistant", content: textoRegistro });
       await salvarMensagem(tel, "intervencao", textoRegistro);
       return res.redirect("/painel/chat/" + tel);
@@ -4561,7 +4587,7 @@ app.post("/painel/intervencao", async (req, res) => {
       { messaging_product: "whatsapp", to: from, text: { body: texto } },
       { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" } }
     );
-    if (!conversas[from]) conversas[from] = [];
+    marcarConversaParcial(from);
     conversas[from].push({ role: "assistant", content: texto });
     await salvarMensagem(from, "intervencao", texto);
     await marcarIntervencaoManual(from);
