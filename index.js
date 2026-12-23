@@ -417,7 +417,102 @@ function detectarInteresseFinanciamento(texto, historicoConversa) {
     "informações sobre financiamento", "informacoes sobre financiamento",
     "quero parcelar", "pode parcelar", "financia", "financiamento"
   ];
-  return frases.some(f => t.includes(f));
+  return frases.some(f => t.includes(f)) || pediuSimulacao(texto);
+}
+
+// ─── Correção 23/12/2026: leitura de respostas por PALAVRA INTEIRA ─────────────────
+// Antes, as listas de CNH/entrada/confirmação usavam texto.includes(palavra). Como a
+// lista tinha "n" e "0", qualquer resposta com a letra "n" virava "Não" ("Sim tenho" →
+// CNH "Não") e qualquer número com zero virava "Sem entrada" ("15000", "10 mil").
+// Da mesma forma "simulação" contava como "sim" e "não quero" como "quero" no pedido
+// de fotos. Agora tudo é comparado por palavra inteira, sem acento.
+function normalizarResposta(texto) {
+  return String(texto || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+}
+
+function palavrasDaResposta(texto) {
+  return normalizarResposta(texto).split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+// Retorna "Sim", "Não", ou null (não deu pra entender → perguntar de novo).
+// Quando a resposta tem sim E não ("Sim mas não peguei ainda"), vale a que vem
+// primeiro e a frase do cliente vai junto pra o consultor ver o detalhe.
+function interpretarRespostaCnh(texto) {
+  const palavras = palavrasDaResposta(texto);
+  const sim = new Set(["sim", "s", "tenho", "possuo", "claro", "afirmativo", "tem", "positivo", "habilitado", "habilitada", "yes", "si", "tengo"]);
+  const nao = new Set(["nao", "n", "negativo", "sem", "nunca", "nenhuma"]);
+  const iSim = palavras.findIndex(p => sim.has(p));
+  const iNao = palavras.findIndex(p => nao.has(p));
+  if (iSim === -1 && iNao === -1) return null;
+  let resposta;
+  if (iSim === -1) resposta = "Não";
+  else if (iNao === -1) resposta = "Sim";
+  else resposta = iSim < iNao ? "Sim" : "Não";
+  const misturada = iSim !== -1 && iNao !== -1;
+  if (misturada) {
+    const frase = String(texto || "").trim().replace(/\s+/g, " ").substring(0, 100);
+    return `${resposta} (cliente disse: "${frase}")`;
+  }
+  return resposta;
+}
+
+// Retorna { valor } com o texto a gravar, ou { perguntarValor: true } quando o cliente
+// disse que tem entrada mas não falou quanto.
+function interpretarRespostaEntrada(texto, entradaSugerida) {
+  const original = String(texto || "").trim().replace(/\s+/g, " ");
+  const t = normalizarResposta(texto);
+  const palavras = palavrasDaResposta(texto);
+  const numeros = (t.match(/\d+(?:[.\s]\d{3})*(?:,\d{1,2})?/g) || [])
+    .map(n => parseFloat(n.replace(/[.\s]/g, "").replace(",", ".")))
+    .filter(n => !isNaN(n));
+  const temValorNumerico = numeros.some(n => n > 0);
+  const numerosPorExtenso = ["um", "uma", "dois", "duas", "tres", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez", "onze", "doze", "quinze", "vinte", "trinta", "quarenta", "cinquenta", "cem", "mil"];
+  const temValorPorExtenso = palavras.includes("mil") && palavras.some(p => numerosPorExtenso.includes(p));
+  const negacao = palavras.some(p => ["nao", "n", "sem", "nenhuma", "nenhum", "nada", "zero"].includes(p))
+    || (numeros.length > 0 && !temValorNumerico);
+  const confirmou = palavras.some(p => ["sim", "isso", "confirmo", "exato", "correto", "certo", "esse", "este"].includes(p));
+
+  if (temValorNumerico || temValorPorExtenso) return { valor: original.substring(0, 120) };
+  if (entradaSugerida && confirmou && !negacao) return { valor: entradaSugerida };
+  if (negacao) return { valor: "Sem entrada" };
+  if (palavras[0] === "sim" || palavras[0] === "tenho") return { perguntarValor: true };
+  return { valor: original.substring(0, 120) };
+}
+
+// Pedido de simulação dito com outras palavras ("consegue fazer uma simulação p mim",
+// "faz a simulação desse"). Sem isso a coleta estruturada não começava, a IA pedia os
+// dados por conta própria e nada era salvo nem avisado (casos de 22/12).
+function pediuSimulacao(texto) {
+  const t = normalizarResposta(texto);
+  if (/\bsimula(cao|coes|r)\s+(p|pra|para|pro|pros)\s+(mim|nos|minha|meu)\b/.test(t)) return true;
+  if (/\bda\s+(pra|para)\b[^.!?\n]{0,25}\bsimula(cao|r)\b/.test(t)) return true;
+  return /\b(fazer|faz|faze|fazem|quero|queria|gostaria|pode|podia|poderia|consegue|conseguem|consigo|tem como|me faz|manda|bora)\b[^.!?\n]{0,30}\bsimula(cao|r)\b/.test(t);
+}
+
+// Correção 23/12/2026: a IA às vezes oferecia a simulação e pedia os dados por conta
+// própria ("Posso fazer uma simulação certinha pra você! Só preciso de alguns dados"),
+// sem a coleta estruturada começar. Aí os dados não eram salvos em simulacoes_credito,
+// o consultor não era avisado e, no fim, a resposta da IA caía na trava de "previsão de
+// chegada". Quando a resposta da IA pede dados de simulação, a coleta estruturada passa
+// a valer a partir da próxima mensagem do cliente.
+function iaPediuDadosDeSimulacao(reply) {
+  const r = normalizarResposta(reply);
+  if (!/\b(simula\w*|financ\w*|credito)\b/.test(r)) return false;
+  if (/\b(ja encaminhei|recebi seus dados|ja tenho (todos )?(os )?seus dados|dados (ja )?(foram )?encaminhados)\b/.test(r)) return false;
+  return /\b(nome completo|cpf|data de nascimento|alguns dados|uns dados|seus dados|dados rapidinho)\b/.test(r);
+}
+
+function simulacaoJaEncaminhadaNaConversa(conversa) {
+  return (conversa || []).slice(-30).some(m => m.role === "assistant" && /Já encaminhei seus dados/.test(m.content || ""));
+}
+
+// Próximo dado que falta na coleta (os dados podem chegar fora de ordem quando a IA
+// pediu tudo de uma vez).
+function proximaEtapaColeta(estado) {
+  if (!estado.nome) return { etapa: "nome", msg: "Agora me passa seu nome completo, por favor 😊" };
+  if (!estado.cpf) return { etapa: "cpf", msg: "Perfeito! Agora me passa seu CPF, por favor (só os números) 😊" };
+  if (!estado.nascimento) return { etapa: "nascimento", msg: "Show! Agora sua data de nascimento (dia/mês/ano) 😊" };
+  return { etapa: "cnh", msg: "Só mais uma coisa: você tem CNH (carteira de motorista)? 😊" };
 }
 
 function validarCPF(cpfTexto) {
@@ -1663,26 +1758,70 @@ async function notificarFotoComAnalise(from, imageBuffer, mimeType, analise, cap
   }
 }
 
+// Correção 23/12/2026: fotos que o cliente manda (inclusive RG e CNH) iam pro bucket
+// PÚBLICO "veiculos", e qualquer pessoa com o link abria. Agora vão pro bucket PRIVADO
+// abaixo, e o painel mostra cada foto por um link assinado que vale 1 hora.
+// O bucket precisa existir antes do deploy (ver scripts/fotos-clientes-privado.sql).
+const BUCKET_FOTOS_CLIENTES = process.env.BUCKET_FOTOS_CLIENTES || "fotos-clientes";
+const PREFIXO_FOTO_CLIENTE_PUBLICA = "/storage/v1/object/public/veiculos/fotos-clientes/";
+
 async function arquivarFotoCliente(urlTemporaria, mediaId, mimeType) {
   // A URL que a Meta devolve pra mídia recebida é assinada e expira rápido (horas, não dias).
-  // Baixamos o arquivo agora e guardamos uma cópia permanente no Supabase Storage,
-  // no mesmo bucket já usado pras fotos/vídeos de veículo, pra nunca perder a foto do cliente.
+  // Baixamos o arquivo agora e guardamos uma cópia permanente no bucket privado.
   try {
     const imgRes = await axios.get(urlTemporaria, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` }, responseType: "arraybuffer" });
     const ext = (mimeType || "image/jpeg").split("/")[1]?.split("+")[0] || "jpg";
-    const nomeArquivo = `fotos-clientes/${mediaId}.${ext}`;
-    const { error } = await supabase.storage.from("veiculos").upload(nomeArquivo, imgRes.data, {
+    const caminho = `${mediaId}.${ext}`;
+    const { error } = await supabase.storage.from(BUCKET_FOTOS_CLIENTES).upload(caminho, imgRes.data, {
       contentType: mimeType || "image/jpeg",
       upsert: true
     });
-    if (error) { console.error("[FotoCliente] Erro ao subir pro Storage:", error.message); return null; }
-    const { data: urlData } = supabase.storage.from("veiculos").getPublicUrl(nomeArquivo);
-    console.log(`[FotoCliente] ✅ Arquivada permanentemente: ${nomeArquivo}`);
-    return urlData?.publicUrl || null;
+    if (error) { console.error(`[FotoCliente] Erro ao subir pro bucket privado ${BUCKET_FOTOS_CLIENTES}:`, error.message); return null; }
+    console.log(`[FotoCliente] ✅ Arquivada no bucket privado: ${BUCKET_FOTOS_CLIENTES}/${caminho}`);
+    return { bucket: BUCKET_FOTOS_CLIENTES, caminho };
   } catch (e) {
     console.error("[FotoCliente] Erro ao arquivar foto do cliente:", e.message);
     return null;
   }
+}
+
+// Gera links assinados (1h) pras fotos de cliente de uma conversa. Aceita os dois
+// formatos gravados em "mensagens": o novo ({ bucket, caminho }) e o antigo (url pública
+// em veiculos/fotos-clientes/...). Pro antigo, tenta o mesmo arquivo no bucket privado
+// (depois da migração); se ainda não foi migrado, mantém a url antiga.
+async function assinarFotosClientes(mensagens) {
+  const mapa = {};
+  const caminhos = new Set();
+  for (const m of mensagens || []) {
+    if (m.tipo !== "client_foto") continue;
+    try {
+      const dados = JSON.parse(m.texto || "{}");
+      if (dados.caminho) caminhos.add(dados.caminho);
+      else if (dados.url && dados.url.includes(PREFIXO_FOTO_CLIENTE_PUBLICA)) {
+        caminhos.add(decodeURIComponent(dados.url.split(PREFIXO_FOTO_CLIENTE_PUBLICA)[1].split("?")[0]));
+      }
+    } catch (e) { /* mensagem antiga mal formada: segue */ }
+  }
+  if (caminhos.size === 0) return mapa;
+  try {
+    const { data, error } = await supabase.storage.from(BUCKET_FOTOS_CLIENTES).createSignedUrls([...caminhos], 3600);
+    if (error) { console.error("[FotoCliente] Erro ao assinar fotos:", error.message); return mapa; }
+    for (const item of data || []) {
+      if (item.signedUrl && !item.error) mapa[item.path] = item.signedUrl;
+    }
+  } catch (e) {
+    console.error("[FotoCliente] Erro ao assinar fotos:", e.message);
+  }
+  return mapa;
+}
+
+function urlFotoClienteParaPainel(dados, linksAssinados) {
+  if (dados.caminho) return linksAssinados[dados.caminho] || null;
+  if (dados.url && dados.url.includes(PREFIXO_FOTO_CLIENTE_PUBLICA)) {
+    const caminho = decodeURIComponent(dados.url.split(PREFIXO_FOTO_CLIENTE_PUBLICA)[1].split("?")[0]);
+    return linksAssinados[caminho] || dados.url;
+  }
+  return dados.url || null;
 }
 
 async function registrarEnvioFotoConsultor(telefone, analise, caption, sucesso, erro) {
@@ -1912,13 +2051,31 @@ function clienteReclamouFotosNaoRecebidas(texto) {
   return false;
 }
 
+// Correção 23/12/2026: a última fala da Sara precisa OFERECER fotos ("posso te mandar as
+// fotos?", "quer ver as fotos?"). Antes bastava conter a palavra "foto" — até "Mandei as
+// fotos do X!" ou "o valor do carro das fotos" — e um "sim" respondendo outra pergunta
+// disparava novo envio.
+function saraOfereceuFotos(ultimaResposta) {
+  const r = normalizarResposta(ultimaResposta);
+  return /\b(posso|consigo|quer que eu|gostaria que eu)\s+(te\s+)?(mand\w*|envi\w*|pass\w*|mostr\w*)\b[^.!?\n]{0,30}\bfotos?\b/.test(r)
+    || /\b(quer|quiser|gostaria de|deseja)\s+(ver|receber)\b[^.!?\n]{0,30}\bfotos?\b/.test(r)
+    || /\bquer\s+(as\s+|umas\s+)?fotos?\b/.test(r)
+    || /\b(te\s+mando|mando|te\s+envio|envio)\s+(as\s+|umas\s+)?fotos?\b[^.!\n]{0,40}\?/.test(r);
+}
+
 function clienteEstaPedindoFotosDoEstoque(texto, historicoConversa) {
   const t = texto.toLowerCase().trim();
   if (clienteEstaEmFluxoTroca(historicoConversa)) return false;
   const ultimaResposta = (historicoConversa || []).filter(m => m.role === "assistant").slice(-1)[0]?.content || "";
   const ultimaRespostaLower = ultimaResposta.toLowerCase();
-  const confirmacoesSimples = ["sim", "quero", "pode", "manda", "claro", "ok", "vai", "manda sim", "quero sim"];
-  const ehConfirmacaoCurta = t.length <= 30 && confirmacoesSimples.some(p => t === p || t.includes(p));
+  // Correção 23/12/2026: confirmação por PALAVRA INTEIRA e sem negação. Antes,
+  // "Vamos esperar a simulação" contava como "sim" e "Não quero valor muito alto" como
+  // "quero", e o sistema mandava fotos sem o cliente pedir (3 envios seguidos em 22/12).
+  const palavrasCliente = palavrasDaResposta(texto);
+  const clienteNegou = palavrasCliente.some(p => p === "nao" || p === "n");
+  const confirmacoesSimples = new Set(["sim", "quero", "pode", "manda", "mande", "claro", "ok", "okay", "vai", "bora", "envia", "isso", "aham", "uhum"]);
+  const ehConfirmacaoCurta = t.length <= 30 && !clienteNegou && palavrasCliente.some(p => confirmacoesSimples.has(p));
+  const ofereceuFotos = saraOfereceuFotos(ultimaResposta);
   // Correcao 2026-11-02: antes disso, uma confirmacao curta tipo "Sim" apos QUALQUER
   // mensagem da Sara contendo "foto" disparava envio de fotos do ESTOQUE - mesmo quando a
   // Sara tinha acabado de PEDIR fotos do carro do CLIENTE pra avaliacao de troca (caso
@@ -1928,9 +2085,17 @@ function clienteEstaPedindoFotosDoEstoque(texto, historicoConversa) {
   // de fotos AO cliente.
   const saraPediuFotoDoCliente = /me\s+mandar?\b[\s\S]{0,25}?fotos?/i.test(ultimaRespostaLower) ||
     /consegue\s+me\s+mandar/i.test(ultimaRespostaLower);
-  if (ehConfirmacaoCurta && ultimaRespostaLower.includes("foto") && !saraPediuFotoDoCliente) return true;
+  if (ehConfirmacaoCurta && ofereceuFotos && !saraPediuFotoDoCliente) return true;
   const naoEPedido = ["te mando", "vou mandar", "vou te mandar", "ja mando", "já mando", "mando agora", "mandando foto", "vou enviar", "to mandando", "tô mandando"];
   if (naoEPedido.some(p => t.includes(p))) return false;
+  // "não precisa mandar as fotos", "não quero ver" → não é pedido.
+  if (/\b(nao|n)\b[^.!?]{0,20}\b(quero|queria|precisa|manda|mande|envia|ver|mostra)\b/.test(normalizarResposta(texto))) return false;
+  // Frases genéricas ("quero ver", "posso ver", "me mostra", "interior", "ver mais") só
+  // contam como pedido de foto se a mensagem falar de foto/imagem/vídeo ou se a Sara
+  // tiver acabado de oferecer fotos. Antes, "quero ver a simulação" ou "posso ver amanhã
+  // na loja" disparavam envio de fotos.
+  const falaDeFoto = /\b(fotos?|imagens?|imagem|videos?|video)\b/.test(normalizarResposta(texto));
+  const pedidosGenericos = ["me mostra", "posso ver", "quero ver", "interior", "ver mais"];
   const ePedido = [
     "tem foto", "tem fotos", "manda foto", "manda as foto", "pode mandar foto",
     "me manda foto", "me passa foto", "quero ver foto", "quero ver as foto",
@@ -1946,8 +2111,9 @@ function clienteEstaPedindoFotosDoEstoque(texto, historicoConversa) {
     "outras foto", "outras fotos", "ver mais"
   ];
   const ePedidoAdicional = ["tem interna", "tem internas", "mais foto", "mais fotos", "outras foto", "outras fotos", "ver mais", "interior", "foto do painel", "foto dos bancos"];
-  if (ePedidoAdicional.some(p => t.includes(p))) return "adicional";
-  return ePedido.some(p => t.includes(p));
+  const valeComoPedido = (p) => t.includes(p) && (!pedidosGenericos.includes(p) || falaDeFoto || ofereceuFotos);
+  if (ePedidoAdicional.some(valeComoPedido)) return "adicional";
+  return ePedido.some(valeComoPedido);
 }
 
 // Palavras genéricas demais para identificar um veículo específico (conectivos comuns em
@@ -2109,11 +2275,21 @@ function formatarEstoque(modeloFiltro = null) {
       return termos.some(t => modelo.includes(t));
     });
     const lista = relevantes.length > 0 ? relevantes : estoqueAtual;
-    return lista.map(v => {
+    const detalhados = lista.map(v => {
       const cabecalho = `${limparTexto(v.modelo || "")} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")} - Cor: ${v.cor ? limparTexto(v.cor) : "não informada no cadastro"}`;
       const descricaoCompleta = limparTexto(v.descricao || "").substring(0, 500);
       return descricaoCompleta ? `${cabecalho}\n Detalhes do anúncio: ${descricaoCompleta}` : cabecalho;
     }).join("\n\n");
+    // Correção 23/12/2026: antes, com um carro em conversa, o prompt levava SÓ esse
+    // modelo, e a Sara dizia que outros carros disponíveis "não estão no estoque" (caso de
+    // 22/12: Etios, 208 e C3 negados numa conversa sobre EcoSport). Agora os demais vão
+    // numa lista curta, sem descrição, pra ela saber que existem.
+    const outros = relevantes.length > 0 ? estoqueAtual.filter(v => !relevantes.includes(v)) : [];
+    if (outros.length === 0) return detalhados;
+    const listaOutros = outros.map(v =>
+      `${limparTexto(v.modelo || "")} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")} - Cor: ${v.cor ? limparTexto(v.cor) : "não informada no cadastro"}`
+    ).join("\n");
+    return `${detalhados}\n\nOUTROS VEÍCULOS DISPONÍVEIS NO ESTOQUE (também estão à venda; se o cliente perguntar por um deles, confirme que temos e use exatamente estes dados):\n${listaOutros}`;
   }
   return estoqueAtual.map(v =>
     `${limparTexto(v.modelo || "")} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")} - Cor: ${v.cor ? limparTexto(v.cor) : "não informada no cadastro"}`
@@ -2132,7 +2308,24 @@ function bloquearPromessaEstoqueFuturo(reply) {
     /assim\s+que\s+chegar.{0,20}aviso/i,
     /avis[oa]\s+quando\s+tivermos/i
   ];
-  if (padroesProibidos.some(p => p.test(reply))) {
+  // Correção 23/12/2026: a trava também pegava avisos legítimos sobre a simulação ou o
+  // consultor ("vou te avisar quando tiver o resultado", "assim que chegar o retorno do
+  // banco te aviso") e trocava a resposta inteira por "não tenho previsão de chegada",
+  // mesmo com o carro no estoque (caso de 22/12, Ka e Gol). Agora só bloqueia quando a
+  // promessa NÃO fala de resultado/retorno/simulação/consultor.
+  const assuntoLegitimo = /\b(resultado|retorno|resposta|simula\w*|aprova\w*|analise|análise|financeira\w*|banco\w*|consultor\w*|equipe|proposta|parcela\w*|credito|crédito|documento\w*|avalia\w*|vistoria|horario|horário|confirma\w*)\b/i;
+  const promessaDeEstoque = padroesProibidos.some(p => {
+    const re = new RegExp(p.source, "gi");
+    let m;
+    while ((m = re.exec(reply)) !== null) {
+      // Só o trecho da própria promessa: o que casou + o que vem até a próxima pontuação.
+      const depois = reply.substring(m.index + m[0].length).split(/[.!?,;\n]/)[0].substring(0, 40);
+      const trecho = m[0] + depois;
+      if (!assuntoLegitimo.test(trecho)) return true;
+    }
+    return false;
+  });
+  if (promessaDeEstoque) {
     return "Não tenho uma previsão de chegada confirmada disso no estoque no momento. Posso anotar seu interesse pro nosso consultor te avisar se algo compatível aparecer, mas sem garantir prazo — quer que eu faça isso? 😊";
   }
   return reply;
@@ -2826,6 +3019,24 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     }
 
     if (estado.etapa === "nome") {
+      // Correção 23/12/2026: aceita CPF ou data de nascimento antes do nome (quando a IA
+      // pediu todos os dados de uma vez e o cliente começou pelo CPF).
+      const cpfAntesDoNome = !estado.cpf ? validarCPF(text) : null;
+      const soNumeros = /^[\d\s\/.\-]+$/.test(text.trim());
+      const dataAntesDoNome = !estado.nascimento && soNumeros && !cpfAntesDoNome ? extrairDataNascimento(text) : null;
+      if (cpfAntesDoNome || dataAntesDoNome) {
+        if (cpfAntesDoNome) estado.cpf = cpfAntesDoNome;
+        if (dataAntesDoNome) estado.nascimento = dataAntesDoNome;
+        await salvarColetaCreditoPendente(from, estado);
+        const msg = `${cpfAntesDoNome ? "Recebi seu CPF" : "Recebi sua data de nascimento"}, obrigada! 😊 Agora me passa seu nome completo, por favor.`;
+        conversas[from].push({ role: "assistant", content: msg });
+        await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
+          { messaging_product: "whatsapp", to: from, text: { body: msg } },
+          { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" } }
+        );
+        await salvarMensagem(from, "sara", msg);
+        return;
+      }
       const nomeDigitado = text.trim();
       const palavrasNaoNome = ["entrada", "parcela", "financi", "desconto", "preço", "preco", "valor", "restante", "seria", "quero", "queria", "gostaria", "consegue", "consigo", "aguardo", "aguardando", "imagens", "espero", "esperando", "então", "entao", "beleza", "obrigado", "obrigada", "posso", "preciso", "foto", "fotos"];
       // Correcao 2026-11-02: palavras de frase/dia da semana que indicam que o cliente
@@ -2840,9 +3051,10 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
       const parecePergunta = text.includes("?") || text.toLowerCase().startsWith("qual") || text.toLowerCase().startsWith("como") || text.toLowerCase().startsWith("quando") || text.toLowerCase().startsWith("quanto") || text.toLowerCase().startsWith("onde") || text.toLowerCase().startsWith("tem") || text.toLowerCase().startsWith("voc") || temDigito || contemPalavraNaoNome;
       if (nomeDigitado.split(/\s+/).length >= 2 && nomeDigitado.length >= 5 && !parecePergunta) {
         estado.nome = nomeDigitado;
-        estado.etapa = "cpf";
+        const proxima = proximaEtapaColeta(estado);
+        estado.etapa = proxima.etapa;
         await salvarColetaCreditoPendente(from, estado);
-        const msg = "Perfeito! Agora me passa seu CPF, por favor (só os números) 😊";
+        const msg = proxima.msg;
         conversas[from].push({ role: "assistant", content: msg });
         await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
           { messaging_product: "whatsapp", to: from, text: { body: msg } },
@@ -2868,9 +3080,10 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
       const cpfValido = validarCPF(text);
       if (cpfValido) {
         estado.cpf = cpfValido;
-        estado.etapa = "nascimento";
+        const proxima = proximaEtapaColeta(estado);
+        estado.etapa = proxima.etapa;
         await salvarColetaCreditoPendente(from, estado);
-        const msg = "Show! Agora sua data de nascimento (dia/mês/ano) 😊";
+        const msg = proxima.msg;
         conversas[from].push({ role: "assistant", content: msg });
         await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
           { messaging_product: "whatsapp", to: from, text: { body: msg } },
@@ -2919,23 +3132,25 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     }
 
     if (estado.etapa === "cnh") {
-      const tCnh = text.toLowerCase().trim();
-      const respostasSimCnh = ["sim", "tenho", "possuo", "s", "claro", "afirmativo"];
-      const respostasNaoCnh = ["não", "nao", "n", "negativo", "não tenho", "nao tenho", "não possuo", "nao possuo"];
-      const disseNaoCnh = respostasNaoCnh.some(p => tCnh === p || tCnh.includes(p));
-      const disseSimCnh = !disseNaoCnh && respostasSimCnh.some(p => tCnh === p || tCnh.includes(p));
+      // Correção 23/12/2026: leitura por palavra inteira (antes "Sim tenho" virava "Não"
+      // porque a lista tinha "n" e era comparada com includes).
+      const respostaCnh = interpretarRespostaCnh(text);
 
-      if (disseSimCnh || disseNaoCnh) {
-        estado.temCnh = disseSimCnh ? "Sim" : "Não";
+      if (respostaCnh) {
+        estado.temCnh = respostaCnh;
         estado.etapa = "entrada";
         await salvarColetaCreditoPendente(from, estado);
 
         const historicoTexto = (conversas[from] || []).map(m => m.content || "").join(" \n ");
-        const matchEntradaPrevia = historicoTexto.match(/entrada[^\d]{0,15}(r\$\s*)?([\d.,]+\s*(mil|k)?)/i)
-          || historicoTexto.match(/([\d.,]+\s*(mil|k)?)\s*(de\s*)?entrada/i);
+        // Correção 23/12/2026: aceita milhar separado por espaço ("10 000 de entrada"); antes
+        // o valor sugerido virava só "000".
+        // Também corrige o valor pego pelo 2º padrão ("5 mil de entrada" virava só "mil").
+        const matchEntradaDepois = historicoTexto.match(/entrada[^\d]{0,15}(r\$\s*)?(\d[\d.,]*(?:\s\d{3})*\s*(mil|k)?)/i);
+        const matchEntradaAntes = !matchEntradaDepois && historicoTexto.match(/(\d[\d.,]*(?:\s\d{3})*\s*(mil|k)?)\s*(de\s*)?entrada/i);
+        const matchEntradaPrevia = matchEntradaDepois || matchEntradaAntes;
 
         if (matchEntradaPrevia) {
-          const valorDetectado = matchEntradaPrevia[2] || matchEntradaPrevia[1];
+          const valorDetectado = matchEntradaDepois ? matchEntradaDepois[2] : matchEntradaAntes[1];
           const msg = `Combinado! Você já tinha mencionado uma entrada de *${valorDetectado.trim()}* aqui na nossa conversa — é esse mesmo o valor? Pode confirmar ou me dizer o valor certo 😊`;
           conversas[from].push({ role: "assistant", content: msg });
           await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
@@ -2969,20 +3184,21 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     }
 
     if (estado.etapa === "entrada") {
-      const tEntrada = text.toLowerCase().trim();
-      const semEntrada = ["não", "nao", "sem entrada", "n", "0", "nenhuma", "não tenho", "nao tenho"];
-      const confirmacoes = ["sim", "isso", "é esse", "e esse", "esse mesmo", "confirmo", "exato", "isso mesmo", "correto"];
-
-      let entradaValor;
-      if (estado.entradaSugerida && confirmacoes.some(p => tEntrada === p || tEntrada.includes(p))) {
-        entradaValor = estado.entradaSugerida;
-      } else if (semEntrada.some(p => tEntrada === p || tEntrada.includes(p))) {
-        entradaValor = "Sem entrada";
-      } else {
-        entradaValor = text.trim();
+      // Correção 23/12/2026: antes, "0" e "n" na lista de "sem entrada" eram comparados com
+      // includes, então "15000", "10 mil" e "2 mil de entrada" viravam "Sem entrada".
+      const respostaEntrada = interpretarRespostaEntrada(text, estado.entradaSugerida);
+      if (respostaEntrada.perguntarValor) {
+        const msg = "Show! E quanto você pretende dar de entrada? 😊";
+        conversas[from].push({ role: "assistant", content: msg });
+        await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
+          { messaging_product: "whatsapp", to: from, text: { body: msg } },
+          { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" } }
+        );
+        await salvarMensagem(from, "sara", msg);
+        return;
       }
 
-      estado.entrada = entradaValor;
+      estado.entrada = respostaEntrada.valor;
 
       let nomeVeiculo = null;
       const veiculoDoEstoque = encontrarVeiculoNoContexto(text, conversas[from], estoqueAtual);
@@ -3201,6 +3417,17 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     reply = await bloquearSeParcelaSemSimulacaoReal(from, reply);
     reply = bloquearPromessaEstoqueFuturo(reply);
     reply = bloquearAdjetivoZeradoComKmAlto(reply, todosTextos.join(" "));
+
+    // Correção 23/12/2026: se a IA ofereceu a simulação e pediu dados, a coleta estruturada
+    // começa aqui, pra os dados serem salvos e o consultor avisado (ver iaPediuDadosDeSimulacao).
+    if (!coletaCredito[from] && iaPediuDadosDeSimulacao(reply) && !simulacaoJaEncaminhadaNaConversa(conversas[from])) {
+      const veiculoDaSimulacao = encontrarVeiculoNoContexto(text, conversas[from], estoqueAtual);
+      coletaCredito[from] = { etapa: "nome" };
+      if (veiculoDaSimulacao) coletaCredito[from].veiculo = `${limparTexto(veiculoDaSimulacao.modelo)} ${veiculoDaSimulacao.ano || ""}`.trim();
+      await salvarColetaCreditoPendente(from, coletaCredito[from]);
+      if (!/nome\s+completo/i.test(reply)) reply = `${reply.trimEnd()}\n\nPra começar, qual seu nome completo?`;
+      console.log(`[Coleta] Iniciada a partir da resposta da IA para ${from}`);
+    }
 
     // Ultima barreira antes de enviar/salvar: mesmo passando pela extracao e pelo
     // limparRespostaIA acima, confere de novo que o texto final nao virou "undefined",
@@ -3598,8 +3825,12 @@ app.post("/webhook", async (req, res) => {
         try {
           const mediaRes = await axios.get(`https://graph.facebook.com/v25.0/${mediaId}`, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } });
           const urlTemporaria = mediaRes.data?.url || null;
-          const urlPermanente = urlTemporaria ? await arquivarFotoCliente(urlTemporaria, mediaId, mimeType) : null;
-          await salvarMensagem(from, "client_foto", JSON.stringify({ mediaId, url: urlPermanente || urlTemporaria, arquivada: !!urlPermanente, caption, mimeType }));
+          const arquivada = urlTemporaria ? await arquivarFotoCliente(urlTemporaria, mediaId, mimeType) : null;
+          if (arquivada) {
+            await salvarMensagem(from, "client_foto", JSON.stringify({ mediaId, bucket: arquivada.bucket, caminho: arquivada.caminho, arquivada: true, caption, mimeType }));
+          } else {
+            await salvarMensagem(from, "client_foto", JSON.stringify({ mediaId, url: urlTemporaria, arquivada: false, caption, mimeType }));
+          }
         } catch (e) {
           await salvarMensagem(from, "client_foto", JSON.stringify({ mediaId, url: null, caption, mimeType }));
         }
@@ -3988,6 +4219,7 @@ app.get("/painel/chat/:tel", async (req, res) => {
   const erro = req.query.erro;
   try {
     const mensagens = await buscarMensagens(tel);
+    const linksFotosClientes = await assinarFotosClientes(mensagens);
     const numero = tel.replace(/\D/g, '');
     const formatado = numero.length >= 12 ? '(' + numero.slice(2,4) + ') ' + numero.slice(4,9) + '-' + numero.slice(9) : tel;
 
@@ -4040,8 +4272,9 @@ app.get("/painel/chat/:tel", async (req, res) => {
         try {
           const dados = JSON.parse(m.texto || '{}');
           const caption = dados.caption ? '<div style="font-size:11px;color:#aaa;margin-top:4px">' + String(dados.caption).replace(/</g,'&lt;') + '</div>' : '';
-          if (dados.url) {
-            conteudo = '<img src="' + dados.url + '" onclick="abrirFoto(this.src)" style="max-width:100%;border-radius:6px;display:block;cursor:zoom-in" onerror="this.style.display=\'none\';this.nextSibling.style.display=\'block\'">' +
+          const urlFoto = urlFotoClienteParaPainel(dados, linksFotosClientes);
+          if (urlFoto) {
+            conteudo = '<img src="' + urlFoto + '" onclick="abrirFoto(this.src)" style="max-width:100%;border-radius:6px;display:block;cursor:zoom-in" onerror="this.style.display=\'none\';this.nextSibling.style.display=\'block\'">' +
               '<div style="display:none;color:#888;font-size:12px">📷 Foto indisponível (link expirou antes de ser arquivada)</div>' + caption;
           } else {
             conteudo = '<div style="color:#888;font-size:12px">📷 Foto recebida' + (dados.caption ? ': ' + dados.caption : '') + '</div>';
