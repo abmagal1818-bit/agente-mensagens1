@@ -1560,6 +1560,18 @@ async function processarFollowUpsPendentes() {
         }
       }
 
+      // O carro do lembrete é copiado quando ele é agendado e passa de nível em nível. Se o
+      // interesse do cliente mudou no CRM desde então (ex.: Voyage -> Kwid), vale o atual.
+      try {
+        const { data: clienteVeiculo } = await supabase.from("clientes").select("veiculo_interesse").eq("telefone", followup.telefone).limit(1);
+        const veiculoAtualCliente = clienteVeiculo?.[0]?.veiculo_interesse;
+        if (veiculoAtualCliente && veiculoAtualCliente !== followup.veiculo_interesse) {
+          console.log(`[FollowUp] Veículo atualizado pelo CRM: ${followup.telefone} — ${followup.veiculo_interesse || "(nenhum)"} -> ${veiculoAtualCliente}`);
+          followup.veiculo_interesse = veiculoAtualCliente;
+          await supabase.from("followups").update({ veiculo_interesse: veiculoAtualCliente }).eq("id", followup.id);
+        }
+      } catch (e) { console.error("[FollowUp] Erro ao ler veículo atual do cliente:", e.message); }
+
       if (followup.veiculo_interesse && !veiculoAindaEstaDisponivel(followup.veiculo_interesse)) {
         await supabase.from("followups").update({ enviado: true }).eq("id", followup.id);
         console.log(`[FollowUp] Cancelado (veiculo vendido/saiu do estoque): ${followup.telefone} — ${followup.veiculo_interesse}`);
@@ -1682,6 +1694,41 @@ async function notificarCarroNaoDisponivel(from, modeloBuscado, infoCliente) {
   } catch (e) { console.error(`[Notificação] Erro carro:`, e.message); }
 }
 
+// Lembretes (follow-ups) só podem citar carro que está no estoque. A checagem antiga aceitava
+// qualquer palavra em comum com qualquer carro do estoque, inclusive a marca e palavras genéricas
+// ("ford", "sedan", "flex"): caso real 28/12/2026, "Ford Focus Sedan 2.0 2011" (fora do estoque)
+// passou como disponível porque existem outros Ford, e a Sara disse a dois clientes que o carro
+// "ainda está disponível". Agora o modelo do carro do estoque precisa aparecer no nome, o ano
+// (quando o nome traz um) precisa bater, e a carroceria (sedan, hatch...) também.
+const MARCAS_VEICULO = new Set(["ford","volkswagen","vw","chevrolet","gm","fiat","renault","peugeot","citroen","toyota","honda","hyundai","kia","nissan","jeep","mitsubishi","bmw","mercedes","benz","audi","volvo","byd","chery","caoa","jac","haval","gwm","great","wall","land","rover","porsche","lexus","jaguar","ram","dodge","suzuki","subaru","mini","chrysler","ssangyong","troller","smart"]);
+const CARROCERIAS_VEICULO = ["sedan","hatch","variant","sw","cross","cabine"];
+const ALIAS_MARCA_VEICULO = { vw: "volkswagen", gm: "chevrolet", benz: "mercedes" };
+
+function tokensVeiculo(str) {
+  return limparTexto(str || "")
+    .toLowerCase()
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/(\w)-(\w)/g, "$1$2") // t-cross -> tcross
+    .split(/[^a-z0-9.]+/)
+    .map(t => t.replace(/^\.+|\.+$/g, ""))
+    .filter(Boolean);
+}
+
+function anosNoNome(tokens) {
+  return tokens.filter(t => /^(19[89]\d|20[0-4]\d)$/.test(t)).map(Number);
+}
+
+// Nome central do modelo no estoque: "Focus Hatch" -> focus, "COMPASS LIMITED 2.0..." -> compass,
+// "208 Sport" -> 208, "Range Rover Evoque" -> range/evoque. Só a 1ª palavra (fora marca e cilindrada),
+// e a 2ª quando a 1ª é só prefixo (Range, Grand, Nova...).
+const PREFIXOS_MODELO = new Set(["range","grand","nova","novo","new"]);
+function modelosCentraisEstoque(v) {
+  const tokens = tokensVeiculo(v.modeloBase || v.modelo || "")
+    .filter(t => !MARCAS_VEICULO.has(t) && !/^\d+[.,]\d+$/.test(t));
+  if (!tokens.length) return [];
+  return PREFIXOS_MODELO.has(tokens[0]) && tokens[1] ? [tokens[0], tokens[1]] : [tokens[0]];
+}
+
 function veiculoAindaEstaDisponivel(nomeVeiculo) {
   if (!nomeVeiculo) return true; // sem veiculo associado, nao ha o que checar
   // Guarda contra condição de corrida na inicialização do servidor: processarFollowUpsPendentes()
@@ -1692,24 +1739,43 @@ function veiculoAindaEstaDisponivel(nomeVeiculo) {
   // carregou nenhuma vez, não dá pra confiar que o veículo "sumiu" — assume disponível e deixa o
   // follow-up seguir; a checagem roda de novo no próximo ciclo (a cada 30min) já com estoque carregado.
   if (!estoqueAtual.length) return true;
-  const normalizarPalavras = (str) => limparTexto(str || "").toLowerCase().split(/\s+/).filter(p => p.length >= 3 && !/^\d+([.,]\d+)?$/.test(p));
-  const nomeLower = limparTexto(nomeVeiculo).toLowerCase();
-  const palavrasBuscadas = normalizarPalavras(nomeVeiculo);
-  if (!palavrasBuscadas.length) return true; // nome generico demais pra checar com seguranca
-  return estoqueAtual.some(v => {
-    const modeloEstoque = limparTexto(v.modelo || "").toLowerCase();
-    const palavrasEstoque = normalizarPalavras(v.modelo);
-    return modeloEstoque.includes(nomeLower) ||
-      nomeLower.includes(modeloEstoque) ||
-      palavrasBuscadas.some(p => palavrasEstoque.includes(p));
+  const tokens = tokensVeiculo(nomeVeiculo);
+  if (!tokens.length) return true;
+  const anos = anosNoNome(tokens);
+  const carrocerias = CARROCERIAS_VEICULO.filter(c => tokens.includes(c));
+
+  const achou = estoqueAtual.some(v => {
+    const centrais = modelosCentraisEstoque(v);
+    if (!centrais.some(c => tokens.includes(c))) return false;
+    if (anos.length) {
+      const anosCarro = [v.ano, v.anoFabricacao].map(Number).filter(Boolean);
+      if (!anos.some(a => anosCarro.includes(a))) return false;
+    }
+    if (carrocerias.length) {
+      const tokensCarro = tokensVeiculo(`${v.modelo || ""} ${v.modeloBase || ""} ${v.versaoTexto || ""}`);
+      if (!carrocerias.every(c => tokensCarro.includes(c))) return false;
+    }
+    return true;
   });
+  if (achou) return true;
+
+  // Nome só com marca (ex.: "jeep"): sem modelo pra conferir, vale se houver carro dessa marca.
+  const semMarcaNemNumero = tokens.filter(t => !MARCAS_VEICULO.has(t) && !/^\d+([.,]\d+)?$/.test(t) && !/^\d+v$/.test(t));
+  if (!semMarcaNemNumero.length) {
+    const marcas = tokens.filter(t => MARCAS_VEICULO.has(t)).map(t => ALIAS_MARCA_VEICULO[t] || t);
+    return estoqueAtual.some(v => {
+      const marcaCarro = tokensVeiculo(v.marca || v.modelo || "").map(t => ALIAS_MARCA_VEICULO[t] || t);
+      return marcas.some(m => marcaCarro.includes(m));
+    });
+  }
+  return false;
 }
 
 async function notificarFollowUpVeiculoVendido(telefone, veiculo) {
   const numero = telefone.replace(/\D/g, "");
   const formatado = numero.length >= 12 ? `+${numero.slice(0,2)} (${numero.slice(2,4)}) ${numero.slice(4,9)}-${numero.slice(9)}` : telefone;
   const linkWhatsApp = `https://wa.me/${numero}`;
-  const mensagem = `⏸️ *Follow-up cancelado — veículo vendido*\nCliente: ${formatado}\nEstava de olho em: *${veiculo}*\n\nEsse veículo já saiu do estoque, então o follow-up automático foi cancelado pra não incomodar o cliente com um carro que já era. Se fizer sentido, oferece uma alternativa parecida.\n\nFalar com cliente: ${linkWhatsApp}`;
+  const mensagem = `⏸️ *Follow-up cancelado — carro fora do estoque*\nCliente: ${formatado}\nEstava de olho em: *${veiculo}*\n\nEsse carro não está no estoque, então o follow-up automático foi cancelado pra Sara não oferecer um carro que não temos. Se fizer sentido, oferece uma alternativa parecida.\n\nFalar com cliente: ${linkWhatsApp}`;
   try {
     await enviarTexto(NUMERO_AUGUSTO, mensagem);
     console.log(`[FollowUp] ✅ Notificado cancelamento (veiculo vendido): ${veiculo} de ${formatado}`);
@@ -1898,6 +1964,7 @@ async function sincronizarEstoque() {
         modeloBase: v.modelo || "",
         versaoTexto: v.versao || "",
         ano: v.ano_modelo || v.ano_fabricacao,
+        anoFabricacao: v.ano_fabricacao,
         km: v.km,
         preco: v.preco,
         descricao: v.descricao || "",
